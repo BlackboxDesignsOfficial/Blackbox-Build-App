@@ -149,7 +149,8 @@ export function WorkspaceEditor({
   // Outside text (reload after an agent edit, revert): replace without losing the view.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || view.state.doc.toString() === value) return;
+    // The editor holds "\n" line endings: a CRLF value is the same text, not an outside edit.
+    if (!view || view.state.doc.toString() === value.replace(/\r\n?/g, "\n")) return;
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
   }, [value]);
 

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Files with Windows (CRLF) line endings no longer look edited the moment they open. Saving keeps their line endings.
+- The Coding Agent's multi-file edits now match and keep CRLF line endings and the BOM.
+- The logic planner and its rules now work with non-ASCII text on every system.
+- Memory stays intact when the app and the Coding Agent write it at the same time. A damaged memory file is set aside and the last good copy restored.
+- A vector cache write cut short by a crash no longer breaks the cache.
+
+**中文 · 修复**
+- 使用 Windows（CRLF）换行的文件打开后不再显示为已修改。保存时保留原有换行符。
+- 编程助手的多文件编辑现在能匹配并保留 CRLF 换行符和 BOM。
+- 逻辑规划器及其规则现在在任何系统上都能处理非 ASCII 文本。
+- 应用和编程助手同时写入记忆时，记忆保持完整。损坏的记忆文件会被移到一旁，并恢复最近一次完好的副本。
+- 崩溃中断的向量缓存写入不再损坏缓存。
+
 ## [0.3.0] - 2026-10-28
 
 > **Highlight:** The Coding Agent now builds, tests, refactors and packages your apps.

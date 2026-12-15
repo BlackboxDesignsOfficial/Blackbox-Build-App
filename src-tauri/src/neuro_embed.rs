@@ -57,10 +57,13 @@ async fn embed_request(
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("the embedding base URL must start with http:// or https://".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    // A server on this computer is reached directly: a system proxy set up for the
+    // internet would otherwise take (and fail) the request to Ollama or LM Studio.
+    if on_this_computer(base) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
     // Ollama: its native endpoint takes keep_alive, so the model stays in VRAM while
     // you work instead of unloading after 5 idle minutes (and reloading slowly);
     // while the app sits hidden in the tray, only a minute after its last use.
@@ -122,6 +125,9 @@ async fn embed_request(
             texts.len(),
             parsed.data.len()
         ));
+    }
+    if parsed.data.iter().any(|d| d.embedding.is_empty()) {
+        return Err("the embedding model returned an empty vector".into());
     }
     Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
 }

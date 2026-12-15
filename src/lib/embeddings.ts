@@ -111,6 +111,11 @@ export function vectorKey(model: string, text: string): string {
 /** The key earlier versions used (read once, then copied under the new key). */
 const legacyKey = (model: string, text: string) => `${model}:${fnv(text)}:${text.length}`;
 
+/** A vector worth keeping: an empty one, once cached, would never be embedded again. */
+function usable(v: unknown): Float32Array | null {
+  return v instanceof Float32Array && v.length > 0 ? v : null;
+}
+
 const HOT_MAX = 2000;
 const hot = new Map<string, Float32Array>();
 function remember(key: string, v: Float32Array): void {
@@ -148,7 +153,7 @@ async function cacheGet(keys: string[]): Promise<Array<Float32Array | null>> {
     keys.forEach((k, i) => {
       const r = store.get(k);
       r.onsuccess = () => {
-        out[i] = r.result instanceof Float32Array ? r.result : null;
+        out[i] = usable(r.result);
       };
     });
     tx.oncomplete = () => resolve(out);
@@ -187,7 +192,7 @@ export async function embed(texts: string[], c: EmbedConfig = getEmbedConfig()):
   if (!texts.length || !embeddingsActive(c)) return null;
   const keys = texts.map((t) => vectorKey(c.model, t));
   try {
-    const found: Array<Float32Array | null> = keys.map((k) => hot.get(k) ?? null);
+    const found: Array<Float32Array | null> = keys.map((k) => usable(hot.get(k)));
     const cold = keys.map((_, i) => i).filter((i) => !found[i]);
     if (cold.length) {
       const stored = await cacheGet(cold.map((i) => keys[i]!));
@@ -228,7 +233,9 @@ export async function embed(texts: string[], c: EmbedConfig = getEmbedConfig()):
       activity.lastError = null;
       const put: Array<[string, Float32Array]> = [];
       batch.forEach((i, j) => {
-        const v = Float32Array.from(vecs[j] ?? []);
+        // An empty answer is not a vector: it is not cached, so the text is embedded again next time.
+        const v = usable(Float32Array.from(vecs[j] ?? []));
+        if (!v) return;
         found[i] = v;
         put.push([keys[i]!, v]);
       });

@@ -30,9 +30,10 @@
 //! sentence twice confirms it instead of duplicating it. Rules are never evicted.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +71,12 @@ const VERSION: u32 = 1;
 /// Recall bumps `uses`. Persist that at most this often, not on every search.
 const SAVE_USES_AFTER_MS: u64 = 15_000;
 const FILE_NAME: &str = "neurosymbolic-memory.json";
+/// The app and the Coding Agent's tool servers share the store: a change waits
+/// this long for another process's change to finish before it goes ahead anyway.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// A copy of the store is kept beside it at most this often, to come back to if
+/// the store is ever damaged.
+const BACKUP_EVERY_MS: u64 = 10 * 60 * 1000;
 
 /// Chat filler that says nothing about code. Dropped from recall queries only,
 /// so a prompt full of "please fix the file" does not recall every entry.
@@ -460,6 +467,107 @@ fn standing_for_eviction(entry: &MemoryEntry, now: u64) -> f64 {
     f64::from(entry.uses) * 3.0 + f64::from(entry.confirmations) * 2.0 - (age_days / 30.0).min(6.0)
 }
 
+/// What identifies a version of the store on disk: its mtime and size.
+fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// The store's lock across processes, held while a change is read, made and
+/// written. Released when dropped.
+struct StoreLock(std::fs::File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// Lock the store against the other processes that share it (the app and the
+/// Coding Agent's tool servers). None when it cannot be had in time or the file
+/// system has no locks: the change then goes ahead unlocked, as before.
+fn lock_store(file: &Path, wait: Duration) -> Option<StoreLock> {
+    let path = file.with_extension("json.lock");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .ok()?;
+    let busy = fs2::lock_contended_error().raw_os_error();
+    let started = Instant::now();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return Some(StoreLock(lock)),
+            Err(e) if e.raw_os_error() == busy && started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Put `tmp` in place of `dest`. Windows refuses for a moment while another
+/// program (an indexer, an antivirus, the other process reading) has it open.
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 8 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(15 * attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A file beside the store that belongs to this process alone (`what` names its use).
+fn temp_beside(file: &Path, what: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    file.with_extension(format!(
+        "json.{what}.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// What reading the store found.
+enum Stored {
+    Missing,
+    /// There, but it could not be read (another program holds it).
+    Unreadable,
+    /// Read, but it is not a store (damaged).
+    Broken,
+    Read(FilePayload),
+}
+
+/// Read the store. A failure is tried again a moment later, so a file caught
+/// in the middle of being replaced is not taken for a damaged one.
+fn read_store(path: &Path) -> Stored {
+    let mut attempt = 0u64;
+    loop {
+        let found = match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Stored::Missing,
+            Err(_) => Stored::Unreadable,
+            Ok(bytes) => match serde_json::from_slice::<FilePayload>(&bytes) {
+                Ok(payload) => return Stored::Read(payload),
+                Err(_) => Stored::Broken,
+            },
+        };
+        attempt += 1;
+        if attempt >= 3 {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(40 * attempt));
+    }
+}
+
 pub struct SymbolicMemory {
     file: PathBuf,
     entries: Vec<MemoryEntry>,
@@ -468,9 +576,11 @@ pub struct SymbolicMemory {
     index: Option<Bm25Index>,
     dirty_uses: bool,
     last_save_ms: u64,
-    /// mtime of the file as last read or written. The CLI's MCP server and the
-    /// app share this store, so a different mtime means another process wrote it.
-    loaded_mtime: Option<SystemTime>,
+    /// mtime and size of the file as last read or written. The CLI's MCP server and
+    /// the app share this store, so a different stamp means another process wrote it.
+    loaded_stamp: Option<(SystemTime, u64)>,
+    /// When this process last kept a copy of the store (`.json.bak`).
+    last_backup_ms: u64,
 }
 
 impl SymbolicMemory {
@@ -482,7 +592,8 @@ impl SymbolicMemory {
             index: None,
             dirty_uses: false,
             last_save_ms: 0,
-            loaded_mtime: None,
+            loaded_stamp: None,
+            last_backup_ms: 0,
         }
     }
 
@@ -491,32 +602,51 @@ impl SymbolicMemory {
         &self.file
     }
 
-    fn file_mtime(&self) -> Option<SystemTime> {
-        std::fs::metadata(&self.file)
-            .and_then(|m| m.modified())
-            .ok()
+    fn backup_file(&self) -> PathBuf {
+        self.file.with_extension("json.bak")
     }
 
     fn load(&mut self) {
-        if self.loaded {
-            if self.file_mtime() == self.loaded_mtime {
+        let stamp = stamp_of(&self.file);
+        if self.loaded && stamp == self.loaded_stamp {
+            return;
+        }
+        // First read, or written by another process since: (re)read.
+        // Unsaved `uses` bumps are dropped.
+        self.entries.clear();
+        self.index = None;
+        self.dirty_uses = false;
+        self.loaded = true;
+        self.loaded_stamp = stamp;
+        let mut restored = false;
+        let payload = match read_store(&self.file) {
+            Stored::Missing => return, // no memory yet: the normal first run
+            Stored::Unreadable => {
+                // Another program holds it right now: read it again next time, and
+                // never write over a store that could not be read.
+                self.loaded = false;
+                self.loaded_stamp = None;
                 return;
             }
-            // Written by the other process: re-read. Unsaved `uses` bumps are dropped.
-            self.entries.clear();
-            self.index = None;
-            self.dirty_uses = false;
-        }
-        self.loaded = true;
-        self.loaded_mtime = self.file_mtime();
-        let Ok(raw) = std::fs::read_to_string(&self.file) else {
-            return; // no memory yet: the normal first run
-        };
-        let Ok(payload) = serde_json::from_str::<FilePayload>(&raw) else {
-            // Keep the unreadable file for the user instead of overwriting it.
-            let aside = self.file.with_extension("json.corrupt");
-            let _ = std::fs::rename(&self.file, aside);
-            return;
+            Stored::Read(payload) => payload,
+            Stored::Broken => {
+                // Keep the damaged file for the user, and go on from the last good copy.
+                let aside = self
+                    .file
+                    .with_extension(format!("json.corrupt-{}", now_ms()));
+                let _ = std::fs::rename(&self.file, &aside);
+                tracing::warn!(target: "blackbox_build::neuro_memory", file = %aside.display(), "the memory store was damaged; it was set aside");
+                match read_store(&self.backup_file()) {
+                    Stored::Read(payload) => {
+                        restored = true;
+                        payload
+                    }
+                    _ => {
+                        self.loaded_stamp = stamp_of(&self.file);
+                        return;
+                    }
+                }
+            }
         };
         let mut seen = HashSet::new();
         for entry in payload.entries {
@@ -527,9 +657,18 @@ impl SymbolicMemory {
                 self.entries.push(entry);
             }
         }
+        if restored {
+            // The last good copy becomes the store again.
+            let _ = self.save();
+        }
     }
 
     fn save(&mut self) -> Result<(), String> {
+        if !self.loaded {
+            return Err(
+                "the memory file could not be read just now, so it was left as it is".into(),
+            );
+        }
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("memory dir: {e}"))?;
         }
@@ -539,13 +678,44 @@ impl SymbolicMemory {
         };
         let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
         // Write beside, then swap, so a crash mid-write cannot truncate the store.
-        let tmp = self.file.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("memory write: {e}"))?;
-        std::fs::rename(&tmp, &self.file).map_err(|e| format!("memory swap: {e}"))?;
+        // The temp file is this process's own: two processes saving at once never
+        // write into the same file.
+        let tmp = temp_beside(&self.file, "tmp");
+        if let Err(e) = std::fs::write(&tmp, text) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("memory write: {e}"));
+        }
+        if let Err(e) = replace_file(&tmp, &self.file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("memory swap: {e}"));
+        }
+        let now = now_ms();
         self.dirty_uses = false;
-        self.last_save_ms = now_ms();
-        self.loaded_mtime = self.file_mtime();
+        self.last_save_ms = now;
+        self.loaded_stamp = stamp_of(&self.file);
+        if now.saturating_sub(self.last_backup_ms) >= BACKUP_EVERY_MS {
+            // A copy to come back to if the store is ever damaged.
+            let copy = temp_beside(&self.file, "baktmp");
+            if std::fs::copy(&self.file, &copy).is_ok()
+                && replace_file(&copy, &self.backup_file()).is_ok()
+            {
+                self.last_backup_ms = now;
+            } else {
+                let _ = std::fs::remove_file(&copy);
+            }
+        }
         Ok(())
+    }
+
+    /// Persist `uses` bumps, unless another process wrote the store since it was
+    /// read: its changes win, and the bumps are dropped (as a re-read drops them).
+    fn save_uses(&mut self) -> Result<(), String> {
+        let _lock = lock_store(&self.file, Duration::from_millis(300));
+        if stamp_of(&self.file) != self.loaded_stamp {
+            self.dirty_uses = false;
+            return Ok(());
+        }
+        self.save()
     }
 
     fn ensure_index(&mut self) {
@@ -568,6 +738,7 @@ impl SymbolicMemory {
         metadata: Option<serde_json::Map<String, serde_json::Value>>,
         project: Option<String>,
     ) -> Result<MemoryEntry, String> {
+        let _lock = lock_store(&self.file, LOCK_WAIT);
         self.load();
         let kind = kind.trim().to_lowercase();
         if !TYPES.contains(&kind.as_str()) {
@@ -631,6 +802,7 @@ impl SymbolicMemory {
     /// reworded), and new entries are added; a sentence memory already holds from
     /// elsewhere is confirmed instead. One save.
     pub fn replace_pack(&mut self, pack: &str, items: Vec<PackItem>) -> Result<PackTaught, String> {
+        let _lock = lock_store(&self.file, LOCK_WAIT);
         self.load();
         let mut out = PackTaught::default();
         let owned = |e: &MemoryEntry| e.metadata.get("pack").and_then(|v| v.as_str()) == Some(pack);
@@ -746,6 +918,7 @@ impl SymbolicMemory {
         content: Option<&str>,
         tags: Option<&[String]>,
     ) -> Result<MemoryEntry, String> {
+        let _lock = lock_store(&self.file, LOCK_WAIT);
         self.load();
         let entry = self
             .entries
@@ -769,6 +942,7 @@ impl SymbolicMemory {
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, String> {
+        let _lock = lock_store(&self.file, LOCK_WAIT);
         self.load();
         let before = self.entries.len();
         self.entries.retain(|e| e.id != id);
@@ -783,6 +957,7 @@ impl SymbolicMemory {
     /// Drop every lesson this training set wrote. A sentence the set only
     /// confirmed (already in memory from somewhere else) has no pack tag and stays.
     pub fn forget_pack(&mut self, pack: &str) -> Result<usize, String> {
+        let _lock = lock_store(&self.file, LOCK_WAIT);
         self.load();
         let before = self.entries.len();
         self.entries
@@ -879,7 +1054,7 @@ impl SymbolicMemory {
             }
             self.dirty_uses = true;
             if now.saturating_sub(self.last_save_ms) >= SAVE_USES_AFTER_MS {
-                let _ = self.save();
+                let _ = self.save_uses();
             }
         }
         merged.into_iter().map(|(_, hit)| hit).collect()
@@ -968,7 +1143,7 @@ impl SymbolicMemory {
     /// Persist pending `uses` bumps. Called on a timer-free path: the next write.
     pub fn flush(&mut self) -> Result<(), String> {
         if self.dirty_uses {
-            self.save()
+            self.save_uses()
         } else {
             Ok(())
         }
@@ -1241,6 +1416,119 @@ mod tests {
             mark_used: false,
             ..SearchOptions::default()
         }
+    }
+
+    fn names_beside(file: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn saves_leave_no_temp_files_and_keep_a_backup() {
+        let mut m = temp_store("tempfiles");
+        for i in 0..3 {
+            m.add(
+                "insight",
+                &format!("note number {i} about saving"),
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let names = names_beside(m.file());
+        assert!(names.iter().all(|n| !n.contains("tmp.")), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with(".json.bak")), "{names:?}");
+    }
+
+    #[test]
+    fn a_damaged_store_is_set_aside_and_the_backup_restored() {
+        let mut m = temp_store("damaged");
+        m.add(
+            "rule",
+            "Always close the pool in shutdown()",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let file = m.file().to_path_buf();
+        std::fs::write(&file, b"{ \"version\": 1, \"entries\": [ {").unwrap();
+        let mut again = SymbolicMemory::new(file.clone());
+        assert_eq!(again.all(&[], None).len(), 1, "restored from the backup");
+        assert!(names_beside(&file)
+            .iter()
+            .any(|n| n.contains(".json.corrupt-")));
+        let mut third = SymbolicMemory::new(file);
+        assert_eq!(third.all(&[], None).len(), 1, "the store reads again");
+    }
+
+    #[test]
+    fn uses_never_overwrite_what_another_process_wrote() {
+        let mut a = temp_store("uses");
+        a.add(
+            "rule",
+            "Prefer the shared pool in database.rs over new clients",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let file = a.file().to_path_buf();
+        let used = SearchOptions {
+            mark_used: true,
+            ..SearchOptions::default()
+        };
+        a.search("shared pool database clients", 5, &used);
+        assert!(a.dirty_uses, "the recall marked a use, saved later");
+        // Another process records something meanwhile.
+        let mut b = SymbolicMemory::new(file.clone());
+        b.add(
+            "failure",
+            "Opening a client per request exhausted the connections",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        a.flush().unwrap();
+        let mut c = SymbolicMemory::new(file);
+        assert_eq!(
+            c.all(&[], None).len(),
+            2,
+            "the other process's entry survives"
+        );
+    }
+
+    #[test]
+    fn two_writers_at_once_keep_every_entry() {
+        let file = temp_store("together").file().to_path_buf();
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    let mut m = SymbolicMemory::new(file);
+                    for i in 0..12 {
+                        m.add(
+                            "insight",
+                            &format!("writer {w} recorded fact number {i} here"),
+                            &[],
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let mut m = SymbolicMemory::new(file);
+        assert_eq!(m.all(&[], None).len(), 24);
     }
 
     #[test]

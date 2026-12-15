@@ -83,6 +83,38 @@ pub fn similarity(a: &QVec, b: &QVec) -> f32 {
     (dot as f64 * f64::from(a.scale) * f64::from(b.scale) / (127.0 * 127.0)) as f32
 }
 
+/// Where the whole records end, when the bytes after `from` (a record boundary
+/// already read) end in a damaged or partial record; None when they are whole.
+fn damaged_tail(file: &mut std::fs::File, from: u64) -> Option<u64> {
+    let len = file.metadata().ok()?.len();
+    if len <= from {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(from)).ok()?;
+    file.read_to_end(&mut bytes).ok()?;
+    let mut i = 0usize;
+    if from == 0 {
+        if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
+            return Some(0);
+        }
+        i = MAGIC.len();
+    }
+    while i < bytes.len() {
+        if i + 14 > bytes.len() {
+            return Some(from + i as u64);
+        }
+        let dims = u16::from_le_bytes([bytes[i + 8], bytes[i + 9]]) as usize;
+        let scale =
+            f32::from_le_bytes([bytes[i + 10], bytes[i + 11], bytes[i + 12], bytes[i + 13]]);
+        if dims == 0 || dims > MAX_DIMS || !scale.is_finite() || i + 14 + dims > bytes.len() {
+            return Some(from + i as u64);
+        }
+        i += 14 + dims;
+    }
+    None
+}
+
 pub struct Store {
     path: PathBuf,
     map: HashMap<u64, QVec>,
@@ -200,6 +232,11 @@ impl Store {
             .open(&self.path);
         if let Ok(mut file) = opened {
             if FileExt::lock_exclusive(&file).is_ok() {
+                // A record cut short (a session killed mid-write) would shift every
+                // record appended after it: cut back to the last whole record first.
+                if let Some(whole) = damaged_tail(&mut file, self.read_to) {
+                    let _ = file.set_len(whole);
+                }
                 let mut ok = match file.seek(SeekFrom::End(0)) {
                     Ok(0) => file.write_all(MAGIC).is_ok(),
                     Ok(_) => true,
@@ -282,6 +319,31 @@ mod tests {
         assert_eq!(two.map.len(), 3);
         let s = similarity(two.get(3).unwrap(), &quantize(&[0.0, 0.0, 1.0]).unwrap());
         assert!(s > 0.99, "{s}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_cut_short_is_dropped_before_the_next_append() {
+        let dir = std::env::temp_dir().join(format!("bb-vectors-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cut.bin");
+        let mut first = Store::new(path.clone());
+        first.put_many(vec![(1, vec![0.5, 0.5, 0.1])]);
+        // A session killed mid-write leaves half a record behind.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&7u64.to_le_bytes()).unwrap();
+        f.write_all(&3u16.to_le_bytes()).unwrap();
+        drop(f);
+        let mut next = Store::new(path.clone());
+        next.put_many(vec![(2, vec![0.1, 0.9, 0.2])]);
+        let fresh = Store::new(path);
+        assert!(fresh.get(1).is_some(), "the record before the cut is kept");
+        assert!(fresh.get(2).is_some(), "the next append lines up again");
+        assert!(fresh.get(7).is_none(), "the cut record is gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

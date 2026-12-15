@@ -6,6 +6,8 @@ import PLAN_PL from "./prolog/plan.pl?raw";
 describe("logic planner (SWI-Prolog)", () => {
   it("quotes strings safely for Prolog", () => {
     expect(pl('C:\\a "b"\nc')).toBe('"C:\\\\a \\"b\\"\\nc"');
+    // Windows line breaks, tabs and stray control characters never reach the facts raw.
+    expect(pl("a\r\nb\tc\u0007d\re")).toBe('"a\\nb\\tc d\\ne"');
   });
 
   it("extracts task terms without filler words", () => {

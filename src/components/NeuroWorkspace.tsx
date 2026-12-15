@@ -44,6 +44,7 @@ import { installBuiltinPacks } from "@/lib/builtinPacks";
 import { primeMemoryEmbeddings } from "@/lib/fusedRecall";
 import { ensureEmbedModel, keepEmbedModelWarm } from "@/lib/embeddings";
 import { checkSyntax } from "@/lib/neuroVerify";
+import { eolOf, toLf, withEol, type Eol } from "@/lib/lineEndings";
 import { isMarkupPath, lintMarkup } from "@/lib/markupLint";
 import { playSystemSound } from "@/lib/systemSounds";
 import { openHtmlPreviewWindow, publishPreviewPage, setPreviewOverride } from "@/lib/htmlPreviewBridge";
@@ -745,8 +746,11 @@ function RunOutput({ run, onClose, onAsk }: { run: { busy: boolean; result: RunR
 }
 
 type Buffer = {
+  /** The editor's text and the file as last read or written, both with "\n" line endings. */
   text: string;
   disk: string;
+  /** The file's own line ending, used again on save (a CRLF file stays CRLF). */
+  eol: Eol;
   mtime: number;
   binary: boolean;
   tooLarge: boolean;
@@ -780,7 +784,7 @@ function Editor() {
     if (!r) return;
     setBuffers((m) => ({
       ...m,
-      [id]: { text: r.text, disk: r.text, mtime: r.mtime, binary: r.binary, tooLarge: r.tooLarge, conflict: null, note: byAgent ? "updated by the agent" : "", checks: m[id]?.checks ?? [], byAgent },
+      [id]: { text: toLf(r.text), disk: toLf(r.text), eol: eolOf(r.text), mtime: r.mtime, binary: r.binary, tooLarge: r.tooLarge, conflict: null, note: byAgent ? "updated by the agent" : "", checks: m[id]?.checks ?? [], byAgent },
     }));
     setDirty(path, false);
   }, []);
@@ -957,7 +961,7 @@ function Editor() {
         } catch {
           /* checks are advisory; the save still happens */
         }
-        const st = await fsWriteText(abs, b.text, b.mtime, force);
+        const st = await fsWriteText(abs, withEol(b.text, b.eol), b.mtime, force);
         setBuffers((m) => ({ ...m, [key]: { ...m[key]!, disk: b.text, mtime: st?.mtime ?? b.mtime, conflict: null, note, checks, byAgent: false } }));
         setDirty(abs, false);
         playSystemSound("settings-exit");

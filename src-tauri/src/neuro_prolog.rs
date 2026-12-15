@@ -67,19 +67,21 @@ fn wait_output(
     use std::io::Read;
     let mut out = child.stdout.take();
     let mut err = child.stderr.take();
+    // Bytes, decoded leniently: one byte the decoder does not expect must not
+    // lose the whole answer.
     let t_out = std::thread::spawn(move || {
-        let mut s = String::new();
+        let mut s = Vec::new();
         if let Some(o) = out.as_mut() {
-            let _ = o.read_to_string(&mut s);
+            let _ = o.read_to_end(&mut s);
         }
-        s
+        String::from_utf8_lossy(&s).into_owned()
     });
     let t_err = std::thread::spawn(move || {
-        let mut s = String::new();
+        let mut s = Vec::new();
         if let Some(e) = err.as_mut() {
-            let _ = e.read_to_string(&mut s);
+            let _ = e.read_to_end(&mut s);
         }
-        s
+        String::from_utf8_lossy(&s).into_owned()
     });
     let started = Instant::now();
     let status = loop {
@@ -102,6 +104,17 @@ fn wait_output(
         t_out.join().unwrap_or_default(),
         t_err.join().unwrap_or_default(),
     ))
+}
+
+/// Both files are read as UTF-8 and the answer is written as UTF-8, whatever the
+/// system's code page: on a Windows set to CP932 (Japanese) or another non-UTF-8
+/// page, a request, path or attribute outside ASCII would otherwise break the
+/// facts or the JSON answer, and the planner and the rules would go quiet.
+const UTF8_STREAMS: &str =
+    "set_stream(user_output,encoding(utf8)),set_stream(user_error,encoding(utf8))";
+
+fn utf8_source(text: &str) -> String {
+    format!(":- encoding(utf8).\n{text}")
 }
 
 /// Run `goal` (a bare predicate name) with `program` and `facts` consulted; stdout on success.
@@ -127,10 +140,10 @@ pub fn run(
     ));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (prog_path, facts_path) = (dir.join("program.pl"), dir.join("facts.pl"));
-    std::fs::write(&prog_path, program).map_err(|e| e.to_string())?;
-    std::fs::write(&facts_path, facts).map_err(|e| e.to_string())?;
+    std::fs::write(&prog_path, utf8_source(program)).map_err(|e| e.to_string())?;
+    std::fs::write(&facts_path, utf8_source(facts)).map_err(|e| e.to_string())?;
     let child = command(&swipl)
-        .args(["-q", "-g", goal, "-t", "halt"])
+        .args(["-q", "-g", UTF8_STREAMS, "-g", goal, "-t", "halt"])
         .arg(&prog_path)
         .arg(&facts_path)
         .spawn()
@@ -214,5 +227,25 @@ mod tests {
         )
         .is_err());
         assert!(super::run("", "", "Main", std::time::Duration::from_secs(1), None).is_err());
+    }
+
+    #[test]
+    fn text_outside_ascii_survives_the_round_trip() {
+        if super::find_swipl_with(None).is_none() {
+            return; // SWI-Prolog is not installed on this machine
+        }
+        let program = ":- use_module(library(http/json)).\n\
+            main :- findall(T, word(T), Ts), json_write_dict(current_output, _{words:Ts}, [width(0)]), nl.\n";
+        let out = super::run(
+            program,
+            "word(\"日本語 — café\").\n",
+            "main",
+            std::time::Duration::from_secs(30),
+            None,
+        )
+        .expect("SWI-Prolog ran the program");
+        let json: serde_json::Value =
+            serde_json::from_str(out.trim().lines().last().unwrap_or("{}")).expect("a JSON answer");
+        assert_eq!(json["words"][0], "日本語 — café");
     }
 }

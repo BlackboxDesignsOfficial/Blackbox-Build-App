@@ -45,7 +45,18 @@ export type SemanticFacts = {
 
 const STOP = new Set("the and for with that this from into make add use fix change update file files code please should would could some more also then when what".split(" "));
 
-export const pl = (s: string): string => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n")}"`;
+/**
+ * A double-quoted Prolog string. Line breaks and tabs become escapes, and any
+ * other control character a space: raw, they could end the string early or
+ * make SWI-Prolog drop the fact.
+ */
+export const pl = (s: string): string =>
+  `"${String(s)
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r\n?|\n/g, "\\n")
+    .replace(/\t/g, "\\t")
+    .replace(/\p{Cc}/gu, " ")}"`;
 const int = (n: number): string => String(Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0);
 
 export function taskTerms(task: string): string[] {

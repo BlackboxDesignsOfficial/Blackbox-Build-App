@@ -167,6 +167,30 @@ fn line_of(text: &str, byte: usize) -> usize {
     text[..byte.min(text.len())].matches('\n').count() + 1
 }
 
+/// True when most of the text's line breaks are CRLF.
+fn uses_crlf(text: &str) -> bool {
+    let crlf = text.matches("\r\n").count();
+    crlf > 0 && crlf * 2 >= text.matches('\n').count()
+}
+
+fn to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// The edited "\n" text in the file's own line endings, with its BOM again.
+fn restore_eol(text: String, crlf: bool, bom: bool) -> String {
+    let text = if crlf {
+        text.replace('\n', "\r\n")
+    } else {
+        text
+    };
+    if bom {
+        format!("\u{feff}{text}")
+    } else {
+        text
+    }
+}
+
 /// (edit index, lines of the original the edit replaces, text it writes)
 type PlannedWrite = (usize, Option<(usize, usize)>, String);
 
@@ -200,6 +224,12 @@ fn plan_file(root: &Path, rel: &str, edits: &[&Edit]) -> Result<FilePlan, String
     } else {
         String::new()
     };
+    // Edits arrive with "\n" line endings. A CRLF file (Windows, git's autocrlf)
+    // is edited in "\n" and written back in CRLF, and a UTF-8 BOM is kept: a
+    // multi-line find still matches, and an edit never rewrites every line.
+    let crlf = uses_crlf(&before);
+    let bom = before.starts_with('\u{feff}');
+    let base = to_lf(before.strip_prefix('\u{feff}').unwrap_or(&before));
 
     // Line ranges refer to the file as it was before this call: apply bottom-up.
     let mut ranges: Vec<&&Edit> = edits
@@ -220,8 +250,8 @@ fn plan_file(root: &Path, rel: &str, edits: &[&Edit]) -> Result<FilePlan, String
             }
         }
     }
-    let total = before.lines().count();
-    let mut text = before.clone();
+    let total = base.lines().count();
+    let mut text = base.clone();
     let mut writes = Vec::new();
     for e in &ranges {
         if let Op::Range { start, end } = e.op {
@@ -231,16 +261,21 @@ fn plan_file(root: &Path, rel: &str, edits: &[&Edit]) -> Result<FilePlan, String
                     e.index
                 ));
             }
-            text = apply_change(&text, &e.text, Some((start, end.min(total.max(start)))));
+            text = apply_change(
+                &text,
+                &to_lf(&e.text),
+                Some((start, end.min(total.max(start)))),
+            );
             writes.push((e.index, Some((start, end)), e.text.clone()));
         }
     }
-    if !ranges.is_empty() && before.ends_with('\n') && !text.ends_with('\n') {
+    if !ranges.is_empty() && base.ends_with('\n') && !text.ends_with('\n') {
         text.push('\n');
     }
     for e in edits {
         match &e.op {
             Op::Find { find } => {
+                let find = to_lf(find);
                 let n = text.matches(find.as_str()).count();
                 if n == 0 {
                     return Err(format!("edits[{}]: the find text was not found in {rel} (it must match exactly, whitespace included)", e.index));
@@ -253,11 +288,16 @@ fn plan_file(root: &Path, rel: &str, edits: &[&Edit]) -> Result<FilePlan, String
                     line_of(&text, at),
                     line_of(&text, at + find.len().saturating_sub(1)),
                 );
-                text = format!("{}{}{}", &text[..at], e.text, &text[at + find.len()..]);
+                text = format!(
+                    "{}{}{}",
+                    &text[..at],
+                    to_lf(&e.text),
+                    &text[at + find.len()..]
+                );
                 writes.push((e.index, Some(lines), e.text.clone()));
             }
             Op::Create => {
-                text = e.text.clone();
+                text = to_lf(&e.text);
                 writes.push((e.index, None, e.text.clone()));
             }
             Op::Append => {
@@ -266,7 +306,7 @@ fn plan_file(root: &Path, rel: &str, edits: &[&Edit]) -> Result<FilePlan, String
                 } else {
                     "\n"
                 };
-                text = format!("{text}{sep}{}", e.text);
+                text = format!("{text}{sep}{}", to_lf(&e.text));
                 writes.push((e.index, None, e.text.clone()));
             }
             Op::Range { .. } => {}
@@ -278,7 +318,7 @@ fn plan_file(root: &Path, rel: &str, edits: &[&Edit]) -> Result<FilePlan, String
         abs,
         existed,
         before,
-        after: text,
+        after: restore_eol(text, crlf, bom),
         writes,
         fingerprints,
     })
@@ -550,5 +590,29 @@ mod tests {
             Some(&root)
         )
         .is_err());
+    }
+
+    #[test]
+    fn keeps_crlf_line_endings_and_the_bom() {
+        let root = ws();
+        let file = root.join("w.js");
+        std::fs::write(
+            &file,
+            "\u{feff}function a() {\r\n  return 1;\r\n}\r\n\r\nfunction b() {\r\n  return 2;\r\n}\r\n",
+        )
+        .unwrap();
+        let out = apply(
+            &serde_json::json!({ "edits": [
+                { "path": "w.js", "find": "function b() {\n  return 2;\n}", "text": "function b() {\n  return 3;\n}" },
+                { "path": "w.js", "start_line": 2, "end_line": 2, "text": "  return 10;" }
+            ]}),
+            Some(&root),
+        )
+        .unwrap();
+        assert!(out.starts_with("Applied 2 edit(s)"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "\u{feff}function a() {\r\n  return 10;\r\n}\r\n\r\nfunction b() {\r\n  return 3;\r\n}\r\n"
+        );
     }
 }
