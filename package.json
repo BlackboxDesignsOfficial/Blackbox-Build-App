@@ -106,7 +106,8 @@
   },
   "pnpm": {
     "overrides": {
-      "markdown-it": "^14.3.3"
+      "markdown-it": "^14.3.3",
+      "dompurify": "^3.5.0"
     }
   }
 }
